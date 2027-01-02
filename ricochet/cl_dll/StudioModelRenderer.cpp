@@ -20,6 +20,7 @@
 #include "r_studioint.h"
 
 #include "StudioModelRenderer.h"
+#include "studio_bone_merge.h"
 #include "GameStudioModelRenderer.h"
 
 // Global engine <-> studio model rendering code interface
@@ -36,6 +37,8 @@ Init
 */
 void CStudioModelRenderer::Init( void )
 {
+	m_nCachedBones = 0;
+
 	// Set up some variables shared with engine
 	m_pCvarHiModels			= IEngineStudio.GetCvar( "cl_himodels" );
 	m_pCvarDeveloper		= IEngineStudio.GetCvar( "developer" );
@@ -60,6 +63,7 @@ CStudioModelRenderer
 */
 CStudioModelRenderer::CStudioModelRenderer( void )
 {
+	m_nCachedBones = 0;
 	m_fDoInterp			= 1;
 	m_fGaitEstimation	= 1;
 	m_pCurrentEntity	= NULL;
@@ -552,6 +556,11 @@ StudioCalcRotations
 */
 void CStudioModelRenderer::StudioCalcRotations ( float pos[][3], vec4_t *q, mstudioseqdesc_t *pseqdesc, mstudioanim_t *panim, float f )
 {
+	StudioCalcRotationsMasked( pos, q, pseqdesc, panim, f, NULL );
+}
+
+void CStudioModelRenderer::StudioCalcRotationsMasked( float pos[][3], vec4_t *q, mstudioseqdesc_t *pseqdesc, mstudioanim_t *panim, float f, const int *sources )
+{
 	int					i;
 	int					frame;
 	mstudiobone_t		*pbone;
@@ -584,10 +593,17 @@ void CStudioModelRenderer::StudioCalcRotations ( float pos[][3], vec4_t *q, mstu
 
 	for (i = 0; i < m_pStudioHeader->numbones; i++, pbone++, panim++) 
 	{
+		if ( sources && sources[i] >= 0 )
+			continue;
+
 		StudioCalcBoneQuaterion( frame, s, pbone, panim, adj, q[i] );
 
 		StudioCalcBonePosition( frame, s, pbone, panim, adj, pos[i] );
 	}
+
+	if ( (unsigned)pseqdesc->motionbone >= (unsigned)m_pStudioHeader->numbones ||
+		 ( sources && sources[pseqdesc->motionbone] >= 0 ) )
+		return;
 
 	if (pseqdesc->motiontype & STUDIO_X)
 	{
@@ -904,16 +920,17 @@ StudioSaveBones
 */
 void CStudioModelRenderer::StudioSaveBones( void )
 {
-	int		i;
-
-	mstudiobone_t		*pbones;
-	pbones = (mstudiobone_t *)((byte *)m_pStudioHeader + m_pStudioHeader->boneindex);
-
 	m_nCachedBones = m_pStudioHeader->numbones;
-
-	for (i = 0; i < m_pStudioHeader->numbones; i++) 
+	if ( m_nCachedBones <= 0 || m_nCachedBones > MAXSTUDIOBONES )
 	{
-		strcpy( m_nCachedBoneNames[i], pbones[i].name );
+		m_nCachedBones = 0;
+		return;
+	}
+
+	const mstudiobone_t *pbones = (mstudiobone_t *)((byte *)m_pStudioHeader + m_pStudioHeader->boneindex);
+	for ( int i = 0; i < m_nCachedBones; ++i )
+	{
+		memcpy( m_nCachedBoneNames[i], pbones[i].name, sizeof( pbones[i].name ) );
 		MatrixCopy( (*m_pbonetransform)[i], m_rgCachedBoneTransform[i] );
 		MatrixCopy( (*m_plighttransform)[i], m_rgCachedLightTransform[i] );
 	}
@@ -928,46 +945,47 @@ StudioMergeBones
 */
 void CStudioModelRenderer::StudioMergeBones ( model_t *m_pSubModel )
 {
-	int					i, j;
-	double				f;
-	int					do_hunt = true;
+	const int count = m_pStudioHeader->numbones;
+	if ( count <= 0 || count > MAXSTUDIOBONES )
+		return;
 
-	mstudiobone_t		*pbones;
-	mstudioseqdesc_t	*pseqdesc;
-	mstudioanim_t		*panim;
-
-	static float		pos[MAXSTUDIOBONES][3];
-	float				bonematrix[3][4];
-	static vec4_t		q[MAXSTUDIOBONES];
-
-	if (m_pCurrentEntity->curstate.sequence >=  m_pStudioHeader->numseq) 
-	{
+	if ( m_pCurrentEntity->curstate.sequence < 0 ||
+		 m_pCurrentEntity->curstate.sequence >= m_pStudioHeader->numseq )
 		m_pCurrentEntity->curstate.sequence = 0;
+
+	const mstudiobone_t *pbones = (mstudiobone_t *)((byte *)m_pStudioHeader + m_pStudioHeader->boneindex);
+	StudioBoneMergeMap merge;
+	const int matched = merge.Build( m_nCachedBoneNames, m_nCachedBones, pbones, count );
+
+	// Fully linked models need neither sequence data nor a local pose.
+	float pos[MAXSTUDIOBONES][3];
+	vec4_t q[MAXSTUDIOBONES];
+	if ( matched != count )
+	{
+		if ( m_pStudioHeader->numseq <= 0 )
+			return;
+
+		mstudioseqdesc_t *pseqdesc = (mstudioseqdesc_t *)((byte *)m_pStudioHeader + m_pStudioHeader->seqindex) + m_pCurrentEntity->curstate.sequence;
+		const float f = StudioEstimateFrame( pseqdesc );
+		mstudioanim_t *panim = StudioGetAnim( m_pSubModel, pseqdesc );
+		if ( matched )
+			StudioCalcRotationsMasked( pos, q, pseqdesc, panim, f, merge.source );
+		else
+			StudioCalcRotations( pos, q, pseqdesc, panim, f );
 	}
 
-	pseqdesc = (mstudioseqdesc_t *)((byte *)m_pStudioHeader + m_pStudioHeader->seqindex) + m_pCurrentEntity->curstate.sequence;
-
-	f = StudioEstimateFrame( pseqdesc );
-
-	panim = StudioGetAnim( m_pSubModel, pseqdesc );
-	StudioCalcRotations( pos, q, pseqdesc, panim, f );
-
-	pbones = (mstudiobone_t *)((byte *)m_pStudioHeader + m_pStudioHeader->boneindex);
-
-
-	for (i = 0; i < m_pStudioHeader->numbones; i++) 
+	// Preserve hierarchy order. Unlinked children may need a just-copied parent.
+	for ( int i = 0; i < count; ++i )
 	{
-		for (j = 0; j < m_nCachedBones; j++)
+		const int j = merge.source[i];
+		if ( j >= 0 )
 		{
-			if (stricmp(pbones[i].name, m_nCachedBoneNames[j]) == 0)
-			{
-				MatrixCopy( m_rgCachedBoneTransform[j], (*m_pbonetransform)[i] );
-				MatrixCopy( m_rgCachedLightTransform[j], (*m_plighttransform)[i] );
-				break;
-			}
+			MatrixCopy( m_rgCachedBoneTransform[j], (*m_pbonetransform)[i] );
+			MatrixCopy( m_rgCachedLightTransform[j], (*m_plighttransform)[i] );
 		}
-		if (j >= m_nCachedBones)
+		else
 		{
+			float bonematrix[3][4];
 			QuaternionMatrix( q[i], bonematrix );
 
 			bonematrix[0][3] = pos[i][0];

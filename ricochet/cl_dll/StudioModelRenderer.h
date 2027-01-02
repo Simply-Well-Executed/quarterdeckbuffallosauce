@@ -70,6 +70,7 @@ public:
 
 	// Compute rotations
 	virtual void StudioCalcRotations ( float pos[][3], vec4_t *q, mstudioseqdesc_t *pseqdesc, mstudioanim_t *panim, float f );
+	void StudioCalcRotationsMasked( float pos[][3], vec4_t *q, mstudioseqdesc_t *pseqdesc, mstudioanim_t *panim, float f, const int *sources );
 
 	// Send bones and verts to renderer
 	virtual void StudioRenderModel ( void );
